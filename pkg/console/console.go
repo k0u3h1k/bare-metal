@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/k0u3h1k/bare-metal/pkg/browser"
 	"github.com/k0u3h1k/bare-metal/pkg/permissions"
 	"github.com/k0u3h1k/bare-metal/pkg/shell"
 )
@@ -125,11 +126,12 @@ func RunInteractiveWithInference(modelName, inferenceURL, systemPrompt string, m
 	}
 }
 
-// processToolCalls scans model output for shell command blocks and executes them
-// with user permission. Returns the filtered response and tool results.
+// processToolCalls scans model output for shell command and browse blocks and
+// executes them with user permission. Returns the filtered response and tool results.
 func processToolCalls(response string, inferenceURL string, maxTokens int) (string, []string) {
 	var toolResults []string
 	processed := detectAndExecuteShellCommands(response, &toolResults, inferenceURL, maxTokens)
+	processed = detectAndExecuteBrowseRequests(processed, &toolResults, inferenceURL, maxTokens)
 	return processed, toolResults
 }
 
@@ -205,6 +207,102 @@ func executeShellCommandWithPermission(command string, inferenceURL string, maxT
 	}
 
 	return fmt.Sprintf("The command '%s' was executed. Result:\n%s", command, output)
+}
+
+// detectAndExecuteBrowseRequests finds ```browse, ```web, or ```fetch fenced
+// blocks containing a URL and fetches them with user permission.
+//
+//	```browse
+//	https://example.com
+//	```
+func detectAndExecuteBrowseRequests(response string, toolResults *[]string, inferenceURL string, maxTokens int) string {
+	lines := strings.Split(response, "\n")
+	var resultLines []string
+	inBlock := false
+	var urlBuffer []string
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+
+		if !inBlock && (trimmed == "```browse" || trimmed == "```web" || trimmed == "```fetch") {
+			inBlock = true
+			urlBuffer = nil
+			continue
+		}
+
+		if inBlock && trimmed == "```" {
+			inBlock = false
+			urlStr := strings.TrimSpace(strings.Join(urlBuffer, " "))
+
+			if urlStr != "" && browser.CanBrowse(urlStr) {
+				result := executeBrowseWithPermission(urlStr, inferenceURL, maxTokens)
+				*toolResults = append(*toolResults, result)
+				resultLines = append(resultLines, fmt.Sprintf("_Browsed: %s_", truncate(urlStr, 60)))
+			} else if urlStr != "" {
+				*toolResults = append(*toolResults, fmt.Sprintf("Browse request rejected: '%s' is not an http/https URL.", urlStr))
+				resultLines = append(resultLines, fmt.Sprintf("_Skipped browse: %s_", truncate(urlStr, 60)))
+			}
+			continue
+		}
+
+		if inBlock {
+			urlBuffer = append(urlBuffer, line)
+			continue
+		}
+
+		resultLines = append(resultLines, line)
+	}
+
+	// If a block was never closed, keep its content rather than dropping it.
+	if inBlock && len(urlBuffer) > 0 {
+		resultLines = append(resultLines, urlBuffer...)
+	}
+
+	return strings.Join(resultLines, "\n")
+}
+
+// executeBrowseWithPermission fetches a URL only after user consent has been
+// granted through the session tracker or an interactive permission prompt.
+func executeBrowseWithPermission(urlStr string, inferenceURL string, maxTokens int) string {
+	req := permissions.Request{
+		Action:      permissions.ActionNetwork,
+		Description: fmt.Sprintf("Browse URL: %s", urlStr),
+		Command:     urlStr,
+		Context:     "The model wants to browse the web to gather information.",
+	}
+
+	// Check session-level consent first.
+	if consent, ok := permissions.DefaultSessionTracker.Check(req); ok {
+		if consent == permissions.ConsentDenied {
+			return fmt.Sprintf("Browse request to '%s' was denied by user (pre-denied via /deny).", urlStr)
+		}
+	} else if !permissions.AllowAll() {
+		consent, err := permissions.Prompt(req)
+		if err != nil {
+			return fmt.Sprintf("Error getting permission: %v", err)
+		}
+		if consent == permissions.ConsentDenied {
+			return fmt.Sprintf("Browse request to '%s' was denied by user.", urlStr)
+		}
+	}
+
+	// Perform the fetch only after consent.
+	fmt.Printf("\n🌐 Fetching %s...\n", urlStr)
+	result, err := browser.Fetch(urlStr)
+	if err != nil {
+		errMsg := fmt.Sprintf("Error browsing '%s': %v", urlStr, err)
+		fmt.Printf("   ⚠️  %s\n", errMsg)
+		return errMsg
+	}
+
+	summary := result.DescribeContent()
+	fmt.Printf("   ✅ %s\n", summary)
+
+	output := fmt.Sprintf("Content fetched from '%s':\n%s\n\n---\n%s", urlStr, summary, result.Text)
+	if result.Truncated {
+		output += "\n\n[Content was truncated due to length]"
+	}
+	return output
 }
 
 // streamCompletion sends a streaming request to the llama-server API and calls

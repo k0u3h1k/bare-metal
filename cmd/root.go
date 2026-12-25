@@ -15,6 +15,10 @@ import (
 
 var cfgFile string
 
+// Version is the CLI version. It defaults to "dev" and can be injected at
+// build time with -ldflags "-X github.com/k0u3h1k/bare-metal/cmd.Version=v0.2.1".
+var Version = "dev"
+
 // rootCmd represents the base command when called without any subcommands.
 var rootCmd = &cobra.Command{
 	Use:   "unbound",
@@ -23,7 +27,7 @@ var rootCmd = &cobra.Command{
 open-source AI models entirely on your machine — no cloud, no censorship,
 no restrictions. Models can be given full system permissions (shell access,
 file I/O, code execution, internet) with your explicit consent.`,
-	Version: "0.1.0-dev",
+	Version: Version,
 }
 
 // Execute adds all child commands to the root command and sets flags appropriately.
